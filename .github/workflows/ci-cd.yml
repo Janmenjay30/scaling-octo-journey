@@ -1,0 +1,78 @@
+name: CI/CD
+
+on:
+  push:
+    branches:
+      - main
+      - staging
+      - dev
+  pull_request:
+    branches:
+      - main
+      - staging
+
+jobs:
+  ci:
+    name: Build & Check (Coordinator, Web, Rust Host Agent)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build Coordinator
+        run: |
+          cd coordinator
+          npm ci
+          npm run build
+
+      - name: Build Web Client
+        run: |
+          cd web
+          npm ci
+          npm run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host-agent
+
+      - name: Check Rust Host Agent
+        run: |
+          cd host-agent
+          cargo check
+
+  deploy:
+    name: Deploy to Google Cloud Run
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy OctoVault to Cloud Run
+        run: |
+          gcloud run deploy octovault \
+            --source . \
+            --region us-central1 \
+            --allow-unauthenticated \
+            --min-instances 1 \
+            --max-instances 1 \
+            --timeout 3600 \
+            --quiet
