@@ -19,6 +19,7 @@ locals {
     "run.googleapis.com",
     "artifactregistry.googleapis.com",
     "cloudbuild.googleapis.com",
+    "container.googleapis.com",
     "iamcredentials.googleapis.com",
     "sts.googleapis.com",
   ])
@@ -26,6 +27,7 @@ locals {
   deployer_roles = toset([
     "roles/run.admin",
     "roles/cloudbuild.builds.editor",
+    "roles/container.developer",
     "roles/iam.serviceAccountUser",
     "roles/artifactregistry.writer",
     "roles/storage.admin",
@@ -139,4 +141,19 @@ resource "google_service_account_iam_member" "github_wif_binding" {
   service_account_id = google_service_account.github_deployer.name
   role               = "roles/iam.workloadIdentityUser"
   member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github_pool.name}/attribute.repository/${var.github_repo}"
+}
+
+resource "google_container_cluster" "octovault" {
+  name                = "${var.service_name}-gke"
+  location            = var.gke_zone
+  initial_node_count  = 1
+  deletion_protection = false
+
+  node_config {
+    machine_type = var.gke_machine_type
+    disk_size_gb = 30
+    oauth_scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+  }
+
+  depends_on = [google_project_service.enabled]
 }

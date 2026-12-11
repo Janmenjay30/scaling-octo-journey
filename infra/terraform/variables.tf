@@ -25,3 +25,15 @@ variable "github_repo" {
   type        = string
   default     = "Janmenjay30/scaling-octo-journey"
 }
+
+variable "gke_zone" {
+  description = "GCP zone for the GKE cluster"
+  type        = string
+  default     = "us-central1-a"
+}
+
+variable "gke_machine_type" {
+  description = "Machine type for GKE nodes"
+  type        = string
+  default     = "e2-medium"
+}
