@@ -1,0 +1,34 @@
+replicaCount: 1
+
+image:
+  repository: us-central1-docker.pkg.dev/project-370dbfa3-3534-423f-bdb/cloud-run-source-deploy/octovault
+  tag: latest
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8080
+
+persistence:
+  enabled: true
+  size: 1Gi
+  accessMode: ReadWriteOnce
+  storageClassName: ""
+
+ingress:
+  enabled: false
+  className: nginx
+  host: octovault.local
+  tls: []
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi

@@ -1,0 +1,5 @@
+project_id      = "project-370dbfa3-3534-423f-bdb"
+region          = "us-central1"
+service_name    = "octovault"
+container_image = "us-central1-docker.pkg.dev/project-370dbfa3-3534-423f-bdb/cloud-run-source-deploy/octovault:latest"
+github_repo     = "Janmenjay30/scaling-octo-journey"

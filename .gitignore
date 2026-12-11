@@ -2,4 +2,7 @@ node_modules/
 dist/
 target/
 host-data/
+.terraform/
+*.tfstate*
+terraform.tfvars
 .DS_Store

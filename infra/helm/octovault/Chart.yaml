@@ -1,0 +1,6 @@
+apiVersion: v2
+name: octovault
+description: Helm chart for OctoVault Coordinator & Web UI (Zero-Knowledge P2P Storage)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
