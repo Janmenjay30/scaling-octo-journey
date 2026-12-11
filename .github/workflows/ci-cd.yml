@@ -123,3 +123,50 @@ jobs:
             --max-instances 1 \
             --timeout 3600 \
             --quiet
+
+  deploy-gke:
+    name: Deploy to GKE (Helm)
+    needs: [ci, terraform]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/1034814084188/locations/global/workloadIdentityPools/github-pool/providers/github-provider
+          service_account: github-deployer@project-370dbfa3-3534-423f-bdb.iam.gserviceaccount.com
+
+      - name: Setup Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build & Push Image to Artifact Registry
+        run: |
+          gcloud builds submit . \
+            --tag us-central1-docker.pkg.dev/project-370dbfa3-3534-423f-bdb/octovault/octovault:${{ github.sha }} \
+            --project=project-370dbfa3-3534-423f-bdb \
+            --quiet
+
+      - name: Get GKE Credentials
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: octovault-gke
+          location: us-central1-a
+          project_id: project-370dbfa3-3534-423f-bdb
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Helm Upgrade / Install on GKE
+        run: |
+          helm upgrade --install octovault infra/helm/octovault \
+            --set service.type=LoadBalancer \
+            --set image.repository=us-central1-docker.pkg.dev/project-370dbfa3-3534-423f-bdb/octovault/octovault \
+            --set image.tag=${{ github.sha }} \
+            --wait \
+            --timeout 5m
