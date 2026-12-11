@@ -53,6 +53,11 @@ interface SharedLinkState {
   error?: string;
 }
 
+interface AuthSession {
+  token: string;
+  user: { userId: string; username: string };
+}
+
 function getDefaultCoordinatorUrl(): string {
   if (import.meta.env.VITE_COORDINATOR_URL) return import.meta.env.VITE_COORDINATOR_URL;
   if (window.location.port === '5173') return 'ws://localhost:8080';
@@ -69,11 +74,6 @@ const COORDINATOR_URL = getDefaultCoordinatorUrl();
 const STORAGE_KEY = 'octovault_files_v1';
 const SESSION_KEY = 'octovault_session_v1';
 
-interface AuthSession {
-  token: string;
-  user: { userId: string; username: string };
-}
-
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -88,7 +88,8 @@ export function App() {
   const [hosts, setHosts] = useState<HostInfo[]>([]);
   const [targetHostId, setTargetHostId] = useState<string>('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [status, setStatus] = useState<string>('Idle');
+  const [dragOver, setDragOver] = useState(false);
+  const [status, setStatus] = useState<string>('Ready for encrypted transfer');
   const [progress, setProgress] = useState<number>(0);
   const [busy, setBusy] = useState(false);
   const [storedFiles, setStoredFiles] = useState<StoredFileMeta[]>(() => {
@@ -193,12 +194,12 @@ export function App() {
         } else if (msg.type === 'pos_verified') {
           if (msg.ok) {
             setStatus(
-              `Proof-of-Storage verified on ${msg.hostId} in ${msg.latencyMs}ms (proof: ${String(
+              `Proof-of-Storage verified on ${msg.hostId} in ${msg.latencyMs}ms (${String(
                 msg.proofHash,
-              ).slice(0, 16)}...)`,
+              ).slice(0, 14)}…)`,
             );
           } else {
-            setStatus(`Proof-of-Storage FAILED: ${msg.error || 'unknown error'}`);
+            setStatus(`Proof-of-Storage failed: ${msg.error || 'unknown error'}`);
           }
         }
       } catch {
@@ -215,7 +216,7 @@ export function App() {
 
     setBusy(true);
     setProgress(0);
-    setStatus('Generating AES-256-GCM key locally...');
+    setStatus('Generating AES-256-GCM key locally…');
 
     try {
       const key = await generateFileKey();
@@ -223,7 +224,7 @@ export function App() {
       const fileId = `file_${crypto.randomUUID().slice(0, 10)}`;
       const totalChunks = Math.max(1, Math.ceil(selectedFile.size / CHUNK_SIZE));
 
-      setStatus('Posting storage request & waiting for a host to accept...');
+      setStatus('Requesting storage slot from mesh…');
 
       const matched = await new Promise<{ hostId: string; hostName: string }>((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -262,7 +263,7 @@ export function App() {
         );
       });
 
-      setStatus(`Matched with ${matched.hostName}. Encrypting & streaming...`);
+      setStatus(`Matched with ${matched.hostName}. Encrypting & streaming…`);
 
       const storedBytes = await sendEncryptedFile({
         ws,
@@ -290,7 +291,7 @@ export function App() {
         ...prev,
       ]);
 
-      setStatus(`Uploaded & encrypted "${selectedFile.name}" on ${matched.hostName}!`);
+      setStatus(`Encrypted & stored "${selectedFile.name}" on ${matched.hostName}`);
       setSelectedFile(null);
     } catch (err) {
       setStatus(`Error: ${(err as Error).message}`);
@@ -313,7 +314,7 @@ export function App() {
 
     setBusy(true);
     setProgress(0);
-    setStatus(`Checking if ${item.hostName} is online...`);
+    setStatus(`Connecting to ${item.hostName}…`);
 
     try {
       const ready = await new Promise<{ hostId: string; hostName: string }>((resolve, reject) => {
@@ -349,7 +350,7 @@ export function App() {
         );
       });
 
-      setStatus(`Streaming encrypted chunks from ${ready.hostName} & decrypting...`);
+      setStatus(`Streaming encrypted chunks from ${ready.hostName}…`);
       const key = await importKeyBase64(item.keyBase64);
       const blob = await retrieveEncryptedFile({
         ws,
@@ -369,7 +370,7 @@ export function App() {
 
       ws.send(JSON.stringify({ type: 'mark_deleted', fileId: item.fileId }));
       setStoredFiles((prev) => prev.filter((f) => f.fileId !== item.fileId));
-      setStatus(`Decrypted "${item.fileName}" and deleted from host!`);
+      setStatus(`Decrypted "${item.fileName}" and removed from host`);
     } catch (err) {
       setStatus(`Error: ${(err as Error).message}`);
     } finally {
@@ -380,7 +381,7 @@ export function App() {
   async function handleBackupVault() {
     const ws = wsRef.current;
     if (!ws || !connected || !vaultId.trim() || !vaultPassphrase) return;
-    setVaultStatus('Deriving Master KEK (PBKDF2 600k) & encrypting vault...');
+    setVaultStatus('Deriving Master KEK (PBKDF2) & encrypting…');
     try {
       const encrypted = await encryptVault(vaultPassphrase, storedFiles);
       await new Promise<void>((resolve, reject) => {
@@ -399,7 +400,7 @@ export function App() {
         ws.addEventListener('message', onSaved);
         ws.send(JSON.stringify({ type: 'save_vault', vaultId: vaultId.trim(), ...encrypted }));
       });
-      setVaultStatus(`Encrypted vault "${vaultId.trim()}" backed up (${storedFiles.length} files).`);
+      setVaultStatus(`Backed up ${storedFiles.length} file key(s) to "${vaultId.trim()}".`);
     } catch (err) {
       setVaultStatus(`Backup failed: ${(err as Error).message}`);
     }
@@ -408,7 +409,7 @@ export function App() {
   async function handleRestoreVault() {
     const ws = wsRef.current;
     if (!ws || !connected || !vaultId.trim() || !vaultPassphrase) return;
-    setVaultStatus('Fetching encrypted vault & decrypting locally...');
+    setVaultStatus('Fetching & decrypting vault locally…');
     try {
       const vault = await new Promise<{ saltB64: string; ivB64: string; ciphertextB64: string } | null>(
         (resolve, reject) => {
@@ -434,7 +435,7 @@ export function App() {
       }
       const restored = await decryptVault<StoredFileMeta[]>(vaultPassphrase, vault);
       setStoredFiles(restored);
-      setVaultStatus(`Restored ${restored.length} encrypted file keys from "${vaultId.trim()}".`);
+      setVaultStatus(`Restored ${restored.length} file key(s) from "${vaultId.trim()}".`);
     } catch {
       setVaultStatus('Decryption failed: wrong passphrase or corrupted vault.');
     }
@@ -443,7 +444,7 @@ export function App() {
   function handleVerifyPos(item: StoredFileMeta) {
     const ws = wsRef.current;
     if (!ws || !connected) return;
-    setStatus(`Sending Proof-of-Storage challenge to ${item.hostName}...`);
+    setStatus(`Challenging ${item.hostName} for Proof-of-Storage…`);
     ws.send(JSON.stringify({ type: 'verify_storage', fileId: item.fileId, hostId: item.hostId }));
   }
 
@@ -452,7 +453,7 @@ export function App() {
       item.keyBase64,
     )}`;
     navigator.clipboard.writeText(url);
-    setStatus(`Copied zero-knowledge share link for "${item.fileName}" (key stays in #fragment).`);
+    setStatus(`Copied zero-knowledge share link for "${item.fileName}"`);
   }
 
   async function handleStartHost() {
@@ -461,7 +462,7 @@ export function App() {
     const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
     const hostId = session ? `host_${session.user.username.toLowerCase()}_${slug}` : `host_${slug}`;
     const totalBytes = Math.max(1, hostQuotaGb) * 1024 * 1024 * 1024;
-    setHostLogs((prev) => [`Starting "${cleanName}" (${hostQuotaGb} GB quota)...`, ...prev]);
+    setHostLogs((prev) => [`Starting "${cleanName}" (${hostQuotaGb} GB quota)…`, ...prev]);
 
     const ctrl = await startBrowserHost({
       coordinatorUrl: COORDINATOR_URL,
@@ -493,11 +494,11 @@ export function App() {
   async function handlePasskeyRegister() {
     const username = authUsername.trim();
     if (!username) {
-      setAuthMsg('Enter a username to register your device passkey.');
+      setAuthMsg('Enter a username first.');
       return;
     }
     setAuthBusy(true);
-    setAuthMsg('Requesting device passkey prompt...');
+    setAuthMsg('Waiting for device passkey…');
     try {
       const optRes = await fetch(`${getApiBaseUrl()}/api/auth/register/options`, {
         method: 'POST',
@@ -519,9 +520,9 @@ export function App() {
         throw new Error(verData.error || 'Passkey verification failed');
       }
       setSession({ token: verData.token, user: verData.user });
-      setAuthMsg(`Device passkey registered for @${verData.user.username}!`);
+      setAuthMsg('');
     } catch (err) {
-      setAuthMsg(`Passkey error: ${(err as Error).message}`);
+      setAuthMsg((err as Error).message);
     } finally {
       setAuthBusy(false);
     }
@@ -529,7 +530,7 @@ export function App() {
 
   async function handlePasskeyLogin() {
     setAuthBusy(true);
-    setAuthMsg('Waiting for device passkey verification...');
+    setAuthMsg('Waiting for device passkey…');
     try {
       const optRes = await fetch(`${getApiBaseUrl()}/api/auth/login/options`, {
         method: 'POST',
@@ -551,426 +552,561 @@ export function App() {
         throw new Error(verData.error || 'Device login failed');
       }
       setSession({ token: verData.token, user: verData.user });
-      setAuthMsg(`Signed in with device passkey as @${verData.user.username}!`);
+      setAuthMsg('');
     } catch (err) {
-      setAuthMsg(`Sign-in error: ${(err as Error).message}`);
+      setAuthMsg((err as Error).message);
     } finally {
       setAuthBusy(false);
     }
   }
 
   const onlineHosts = hosts.filter((h) => h.online);
+  const hostQuotaBytes = Math.max(1, hostQuotaGb) * 1024 * 1024 * 1024;
+  const hostUsagePct = Math.min(100, Math.round((hostStats.usedBytes / hostQuotaBytes) * 100));
 
   return (
-    <div className="container">
-      <header className="header">
-        <div>
-          <h1>OctoVault</h1>
-          <p className="subtitle">Personal Cloud Mesh & Zero-Knowledge P2P Storage</p>
-        </div>
-        <div className="actions" style={{ alignItems: 'center' }}>
-          <div className={`badge ${connected ? 'badge-ok' : 'badge-err'}`}>
-            {connected ? `Client (${clientId || '...'})` : 'Disconnected'}
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="topbar-inner">
+          <a className="brand" href="/">
+            <span className="brand-mark" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <rect x="3" y="11" width="18" height="10" rx="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+            </span>
+            <span className="brand-name">OctoVault</span>
+          </a>
+
+          <div className="segmented" role="tablist">
+            <button
+              className={`segmented-btn ${mode === 'client' ? 'active' : ''}`}
+              onClick={() => setMode('client')}
+            >
+              Client
+            </button>
+            <button
+              className={`segmented-btn ${mode === 'host' ? 'active' : ''}`}
+              onClick={() => setMode('host')}
+            >
+              Host Node
+            </button>
           </div>
-          {hostRunning && <div className="badge badge-ok">Host Online</div>}
+
+          <div className="status-pills">
+            <span className="pill">
+              <span className={`dot ${connected ? 'dot-live' : 'dot-err'}`} />
+              {connected ? (clientId ? clientId : 'Connected') : 'Offline'}
+            </span>
+            {hostRunning && (
+              <span className="pill">
+                <span className="dot dot-live" />
+                Host Active
+              </span>
+            )}
+          </div>
         </div>
       </header>
 
-      <section className="card" style={{ marginBottom: 20 }}>
-        {session ? (
-          <div className="preview-header">
-            <div>
-              <strong>Signed in with Device Passkey:</strong>{' '}
-              <span className="mono">@{session.user.username}</span>{' '}
-              <span className="muted">({session.user.userId})</span>
+      <main className="main">
+        {/* Device Passkey Account Bar */}
+        <section className="auth-bar">
+          {session ? (
+            <>
+              <div className="auth-bar-left">
+                <span className="dot dot-live" />
+                <span>
+                  Device Passkey: <strong>@{session.user.username}</strong>
+                </span>
+                <span className="mono">{session.user.userId}</span>
+              </div>
+              <button
+                className="btn-ghost"
+                onClick={() => {
+                  setSession(null);
+                  setAuthMsg('');
+                }}
+              >
+                Sign out
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="auth-bar-left">
+                <span className="label" style={{ color: 'var(--text)' }}>
+                  Device Passkey
+                </span>
+                <span className="row-sub" style={{ margin: 0 }}>
+                  Bind your host & vault to this device (Touch ID / Face ID / PIN)
+                </span>
+              </div>
+              <div className="auth-bar-right">
+                <input
+                  className="input"
+                  style={{ width: 170 }}
+                  placeholder="Username"
+                  value={authUsername}
+                  disabled={authBusy}
+                  onChange={(e) => setAuthUsername(e.target.value)}
+                />
+                <button className="btn-primary" disabled={authBusy} onClick={handlePasskeyRegister}>
+                  Register Device
+                </button>
+                <button className="btn-ghost" disabled={authBusy} onClick={handlePasskeyLogin}>
+                  Sign In
+                </button>
+                {authMsg && <span className="row-sub">{authMsg}</span>}
+              </div>
+            </>
+          )}
+        </section>
+
+        {/* Shared Link Card */}
+        {sharedLink && (
+          <section className="card" style={{ marginBottom: 20 }}>
+            <div className="card-header">
+              <h2 className="card-title">Shared Encrypted File</h2>
+              <a className="btn-ghost" href="/">
+                Close
+              </a>
             </div>
-            <button
-              className="btn-secondary"
-              onClick={() => {
-                setSession(null);
-                setAuthMsg('Signed out.');
-              }}
-            >
-              Sign Out
-            </button>
-          </div>
-        ) : (
-          <div className="actions" style={{ alignItems: 'center' }}>
-            <input
-              className="input"
-              style={{ maxWidth: 220 }}
-              placeholder="Username (for new passkey)"
-              value={authUsername}
-              disabled={authBusy}
-              onChange={(e) => setAuthUsername(e.target.value)}
-            />
-            <button className="btn" disabled={authBusy} onClick={handlePasskeyRegister}>
-              Register Device (Passkey)
-            </button>
-            <button className="btn-secondary" disabled={authBusy} onClick={handlePasskeyLogin}>
-              Sign In with Device
-            </button>
-            {authMsg && <span className="muted">{authMsg}</span>}
-          </div>
+            {sharedLink.error ? (
+              <p className="warn-text">{sharedLink.error}</p>
+            ) : !sharedLink.meta ? (
+              <p className="card-desc">Resolving file metadata…</p>
+            ) : (
+              <div className="row-item">
+                <div className="row-meta">
+                  <div className="row-title">{sharedLink.meta.fileName}</div>
+                  <div className="row-sub">
+                    {formatBytes(sharedLink.meta.totalBytes)} · Host: {sharedLink.meta.hostName}
+                  </div>
+                </div>
+                <button
+                  className="btn-primary"
+                  disabled={busy || !connected || !sharedLink.meta.hostOnline}
+                  onClick={() =>
+                    handleRetrieve({
+                      fileId: sharedLink.fileId,
+                      fileName: sharedLink.meta!.fileName,
+                      mimeType: sharedLink.meta!.mimeType,
+                      totalChunks: sharedLink.meta!.totalChunks,
+                      hostId: sharedLink.meta!.hostId,
+                      hostName: sharedLink.meta!.hostName,
+                      keyBase64: sharedLink.keyBase64,
+                    })
+                  }
+                >
+                  {busy ? 'Decrypting…' : 'Decrypt & Download'}
+                </button>
+              </div>
+            )}
+          </section>
         )}
-      </section>
 
-      <div className="tabs">
-        <button
-          className={`tab ${mode === 'client' ? 'tab-active' : ''}`}
-          onClick={() => setMode('client')}
-        >
-          Use Storage (Client)
-        </button>
-        <button
-          className={`tab ${mode === 'host' ? 'tab-active' : ''}`}
-          onClick={() => setMode('host')}
-        >
-          Lend Storage (Host System)
-        </button>
-      </div>
-
-      {mode === 'host' ? (
-        <div className="grid">
-          <section className="card">
-            <h2>Lend Storage From This Device</h2>
-            <p className="muted">
-              Register your laptop or phone as an encrypted storage node directly in the browser
-              (stored in IndexedDB). You only ever hold unreadable AES-256-GCM chunks.
-            </p>
-            <div className="field">
-              <label className="muted">Host Name</label>
-              <input
-                className="input"
-                disabled={hostRunning}
-                value={hostName}
-                onChange={(e) => setHostName(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label className="muted">Storage Quota to Lend (GB)</label>
-              <input
-                className="input"
-                type="number"
-                min={1}
-                max={100}
-                disabled={hostRunning}
-                value={hostQuotaGb}
-                onChange={(e) => setHostQuotaGb(Number(e.target.value) || 1)}
-              />
-            </div>
-            <div className="field">
-              <label className="muted">Host Secret Token (optional, prevents spoofing)</label>
-              <input
-                className="input"
-                type="password"
-                placeholder="Optional secret token"
-                disabled={hostRunning}
-                value={hostToken}
-                onChange={(e) => setHostToken(e.target.value)}
-              />
-            </div>
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                disabled={hostRunning}
-                checked={hostAutoAccept}
-                onChange={(e) => setHostAutoAccept(e.target.checked)}
-              />
-              <span className="muted">Auto-accept incoming storage requests</span>
-            </label>
-            <div style={{ marginTop: 12 }}>
-              {hostRunning ? (
-                <button className="btn-secondary" onClick={handleStopHost}>
-                  Stop Lending Storage
-                </button>
-              ) : (
-                <button className="btn" onClick={handleStartHost}>
-                  Start Lending Storage
-                </button>
-              )}
-            </div>
-            <div className="status-box">
-              <strong>Used:</strong> {formatBytes(hostStats.usedBytes)} /{' '}
-              {formatBytes(hostQuotaGb * 1024 * 1024 * 1024)}
-            </div>
-            <p className="muted" style={{ marginTop: 12 }}>
-              For 24/7 background disk hosting on a laptop/NAS, run the Rust CLI:{' '}
-              <span className="mono">
-                cargo run -- --name my-laptop --storage-gb 10 --coordinator {COORDINATOR_URL}
-              </span>
-            </p>
-          </section>
-
-          <section className="card">
-            <h2>Open Storage Requests ({hostOpenReqs.length})</h2>
-            {hostOpenReqs.length === 0 ? (
-              <p className="muted">No open requests right now.</p>
-            ) : (
-              <ul className="list">
-                {hostOpenReqs.map((r) => (
-                  <li key={r.requestId} className="list-item">
-                    <div>
-                      <strong>{r.fileName}</strong> ({formatBytes(r.totalBytes)})
-                    </div>
-                    <button
-                      className="btn"
-                      disabled={!hostRunning}
-                      onClick={() => hostCtrlRef.current?.acceptRequest(r.requestId)}
-                    >
-                      Accept
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-
-            <hr className="divider" />
-            <h2>Encrypted Blobs Stored Here ({hostStats.files.length})</h2>
-            {hostStats.files.length === 0 ? (
-              <p className="muted">No encrypted chunks stored on this device yet.</p>
-            ) : (
-              <ul className="list">
-                {hostStats.files.map((f) => (
-                  <li key={f.fileId} className="list-item">
-                    <div>
-                      <span className="mono">{f.fileId}</span>
-                      <div className="muted">
-                        {f.chunks} chunks • {formatBytes(f.bytes)} (encrypted)
-                      </div>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-
-            <hr className="divider" />
-            <h2>Host Activity Log</h2>
-            <div className="status-box" style={{ maxHeight: 160, overflowY: 'auto' }}>
-              {hostLogs.length === 0 ? (
-                <div className="muted">Waiting to start...</div>
-              ) : (
-                hostLogs.map((line, idx) => (
-                  <div key={idx} className="mono">
-                    {line}
-                  </div>
-                ))
-              )}
-            </div>
-          </section>
-        </div>
-      ) : (
-        <>
-
-      {sharedLink && (
-        <section className="card" style={{ marginBottom: 20, borderColor: '#2f81f7' }}>
-          <div className="preview-header">
-            <h2>Shared Zero-Knowledge File</h2>
-            <a className="btn-secondary" href="/">
-              Open Full App
-            </a>
-          </div>
-          {sharedLink.error ? (
-            <p className="warn">{sharedLink.error}</p>
-          ) : !sharedLink.meta ? (
-            <p className="muted">Loading file metadata...</p>
-          ) : (
-            <div>
-              <p className="meta">
-                <strong>{sharedLink.meta.fileName}</strong> ({formatBytes(sharedLink.meta.totalBytes)}) on{' '}
-                <strong>{sharedLink.meta.hostName}</strong>
-              </p>
-              <button
-                className="btn"
-                disabled={busy || !connected || !sharedLink.meta.hostOnline}
-                onClick={() =>
-                  handleRetrieve({
-                    fileId: sharedLink.fileId,
-                    fileName: sharedLink.meta!.fileName,
-                    mimeType: sharedLink.meta!.mimeType,
-                    totalChunks: sharedLink.meta!.totalChunks,
-                    hostId: sharedLink.meta!.hostId,
-                    hostName: sharedLink.meta!.hostName,
-                    keyBase64: sharedLink.keyBase64,
-                  })
-                }
-              >
-                {busy ? 'Decrypting...' : 'Decrypt & Play / Download'}
-              </button>
-            </div>
-          )}
-        </section>
-      )}
-
-      <div className="grid">
-        <section className="card">
-          <h2>1. Upload & Encrypt</h2>
-          <p className="muted">
-            Your file is encrypted in your browser with AES-256-GCM before leaving your device.
-          </p>
-          <div className="field">
-            <label className="muted">Target Host</label>
-            <select
-              className="input"
-              value={targetHostId}
-              disabled={busy}
-              onChange={(e) => setTargetHostId(e.target.value)}
-            >
-              <option value="">Any Online Host (Auto-match)</option>
-              {onlineHosts.map((h) => (
-                <option key={h.hostId} value={h.hostId}>
-                  {h.name} ({formatBytes(Math.max(0, h.totalBytes - h.usedBytes))} free)
-                </option>
-              ))}
-            </select>
-          </div>
-          <input
-            type="file"
-            disabled={busy}
-            onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
-          />
-          {selectedFile && (
-            <p className="meta">
-              Selected: <strong>{selectedFile.name}</strong> ({formatBytes(selectedFile.size)})
-            </p>
-          )}
-          <div style={{ marginTop: 12 }}>
-            <button
-              className="btn"
-              disabled={!connected || !selectedFile || busy || onlineHosts.length === 0}
-              onClick={handleUpload}
-            >
-              {busy ? 'Transferring...' : 'Request Storage & Encrypt Upload'}
-            </button>
-          </div>
-          {onlineHosts.length === 0 && (
-            <p className="warn">No online hosts available. Start the Rust host-agent first.</p>
-          )}
-          <div className="status-box">
-            <div>{status}</div>
-            {progress > 0 && (
-              <progress value={progress} max={100} style={{ width: '100%', marginTop: 8 }} />
-            )}
-          </div>
-        </section>
-
-        <section className="card">
-          <h2>Online Storage Hosts ({onlineHosts.length})</h2>
-          {hosts.length === 0 ? (
-            <p className="muted">No hosts registered yet.</p>
-          ) : (
-            <ul className="list">
-              {hosts.map((h) => (
-                <li key={h.hostId} className="list-item">
-                  <div>
-                    <strong>{h.name}</strong> <span className="mono">({h.hostId})</span>
-                    <div className="muted">
-                      Free: {formatBytes(Math.max(0, h.totalBytes - h.usedBytes))} /{' '}
-                      {formatBytes(h.totalBytes)}
-                    </div>
-                  </div>
-                  <span className={`badge ${h.online ? 'badge-ok' : 'badge-off'}`}>
-                    {h.online ? 'Online' : 'Offline'}
+        {mode === 'host' ? (
+          <div className="workspace">
+            <div className="stack">
+              <section className="card">
+                <div className="card-header">
+                  <h2 className="card-title">Browser Storage Node</h2>
+                  <span className="pill">
+                    <span className={`dot ${hostRunning ? 'dot-live' : ''}`} />
+                    {hostRunning ? 'Online' : 'Stopped'}
                   </span>
-                </li>
-              ))}
-            </ul>
-          )}
+                </div>
+                <p className="card-desc">
+                  Lend spare disk space directly from this browser via IndexedDB. Stored chunks are
+                  AES-256-GCM encrypted and unreadable by this device.
+                </p>
+                <div className="field">
+                  <label className="label">Node Name</label>
+                  <input
+                    className="input"
+                    disabled={hostRunning}
+                    value={hostName}
+                    onChange={(e) => setHostName(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label className="label">Storage Quota (GB)</label>
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    max={100}
+                    disabled={hostRunning}
+                    value={hostQuotaGb}
+                    onChange={(e) => setHostQuotaGb(Number(e.target.value) || 1)}
+                  />
+                </div>
+                <div className="field">
+                  <label className="label">Optional Host Secret Token</label>
+                  <input
+                    className="input"
+                    type="password"
+                    placeholder="Prevents hostId spoofing"
+                    disabled={hostRunning}
+                    value={hostToken}
+                    onChange={(e) => setHostToken(e.target.value)}
+                  />
+                </div>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    disabled={hostRunning}
+                    checked={hostAutoAccept}
+                    onChange={(e) => setHostAutoAccept(e.target.checked)}
+                  />
+                  Auto-accept incoming storage requests
+                </label>
 
-          <hr className="divider" />
-          <h2>Encrypted Key Vault Sync</h2>
-          <p className="muted">
-            Wrap your file keys locally with a passphrase (PBKDF2 + AES-256-GCM) to restore on any device.
-          </p>
-          <div className="vault-form">
-            <input
-              className="input"
-              placeholder="Vault ID (e.g. my-vault)"
-              value={vaultId}
-              onChange={(e) => setVaultId(e.target.value)}
-            />
-            <input
-              className="input"
-              type="password"
-              placeholder="Passphrase (never leaves browser)"
-              value={vaultPassphrase}
-              onChange={(e) => setVaultPassphrase(e.target.value)}
-            />
-            <div className="actions">
-              <button
-                className="btn-secondary"
-                disabled={!connected || !vaultId.trim() || !vaultPassphrase}
-                onClick={handleBackupVault}
-              >
-                Backup Vault
-              </button>
-              <button
-                className="btn-secondary"
-                disabled={!connected || !vaultId.trim() || !vaultPassphrase}
-                onClick={handleRestoreVault}
-              >
-                Restore Vault
-              </button>
-            </div>
-            {vaultStatus && <div className="muted">{vaultStatus}</div>}
-          </div>
-        </section>
-      </div>
+                <div className="actions">
+                  {hostRunning ? (
+                    <button className="btn-ghost" onClick={handleStopHost}>
+                      Stop Node
+                    </button>
+                  ) : (
+                    <button className="btn-primary" onClick={handleStartHost}>
+                      Start Lending Storage
+                    </button>
+                  )}
+                </div>
 
-      <section className="card" style={{ marginTop: 20 }}>
-        <h2>2. My Encrypted Files</h2>
-        {storedFiles.length === 0 ? (
-          <p className="muted">No files uploaded or restored in this browser yet.</p>
-        ) : (
-          <ul className="list">
-            {storedFiles.map((f) => (
-              <li key={f.fileId} className="list-item">
-                <div>
-                  <strong>{f.fileName}</strong> ({formatBytes(f.totalBytes)})
-                  <div className="muted">
-                    Host: {f.hostName} • File ID: <span className="mono">{f.fileId}</span>
+                <div className="status-banner">
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Allocated Usage</span>
+                    <span className="mono">
+                      {formatBytes(hostStats.usedBytes)} / {formatBytes(hostQuotaBytes)}
+                    </span>
                   </div>
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${hostUsagePct}%` }} />
+                  </div>
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <h2 className="card-title">Encrypted Blobs on This Device</h2>
+                  <span className="mono">{hostStats.files.length} files</span>
+                </div>
+                {hostStats.files.length === 0 ? (
+                  <div className="empty-state">No encrypted blobs stored on this device.</div>
+                ) : (
+                  <ul className="list">
+                    {hostStats.files.map((f) => (
+                      <li key={f.fileId} className="row-item">
+                        <div className="row-meta">
+                          <div className="mono">{f.fileId}</div>
+                          <div className="row-sub">
+                            {f.chunks} chunks · {formatBytes(f.bytes)}
+                          </div>
+                        </div>
+                        <span className="pill">Encrypted</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            </div>
+
+            <div className="stack">
+              <section className="card">
+                <div className="card-header">
+                  <h2 className="card-title">Open Requests</h2>
+                  <span className="mono">{hostOpenReqs.length}</span>
+                </div>
+                {hostOpenReqs.length === 0 ? (
+                  <div className="empty-state">No pending storage requests.</div>
+                ) : (
+                  <ul className="list">
+                    {hostOpenReqs.map((r) => (
+                      <li key={r.requestId} className="row-item">
+                        <div className="row-meta">
+                          <div className="row-title">{r.fileName}</div>
+                          <div className="row-sub">{formatBytes(r.totalBytes)}</div>
+                        </div>
+                        <button
+                          className="btn-primary"
+                          disabled={!hostRunning}
+                          onClick={() => hostCtrlRef.current?.acceptRequest(r.requestId)}
+                        >
+                          Accept
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <h2 className="card-title">Node Activity</h2>
+                </div>
+                <div className="log-box">
+                  {hostLogs.length === 0 ? (
+                    <span className="row-sub">Waiting to start…</span>
+                  ) : (
+                    hostLogs.map((line, idx) => (
+                      <div key={idx} className="mono">
+                        {line}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+            </div>
+          </div>
+        ) : (
+          <div className="workspace">
+            <div className="stack">
+              <section className="card">
+                <div className="card-header">
+                  <h2 className="card-title">Encrypt & Transfer</h2>
+                  <span className="mono">AES-256-GCM · 32 KB chunks</span>
+                </div>
+
+                <div
+                  className={`dropzone ${dragOver ? 'drag-over' : ''}`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOver(true);
+                  }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOver(false);
+                    const file = e.dataTransfer.files?.[0];
+                    if (file && !busy) setSelectedFile(file);
+                  }}
+                >
+                  <input
+                    type="file"
+                    disabled={busy}
+                    onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
+                  />
+                  <div className="dropzone-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="17 8 12 3 7 8" />
+                      <line x1="12" y1="3" x2="12" y2="15" />
+                    </svg>
+                  </div>
+                  <div className="dropzone-title">Drop a file here, or click to browse</div>
+                  <div className="dropzone-sub">
+                    Encrypted in your browser before leaving your device
+                  </div>
+                </div>
+
+                {selectedFile && (
+                  <div className="selected-file-bar">
+                    <div className="row-meta">
+                      <div className="row-title">{selectedFile.name}</div>
+                      <div className="row-sub">{formatBytes(selectedFile.size)}</div>
+                    </div>
+                    <button className="btn-ghost" disabled={busy} onClick={() => setSelectedFile(null)}>
+                      Clear
+                    </button>
+                  </div>
+                )}
+
+                <div className="field" style={{ marginTop: 14 }}>
+                  <label className="label">Destination Host</label>
+                  <select
+                    className="select"
+                    value={targetHostId}
+                    disabled={busy}
+                    onChange={(e) => setTargetHostId(e.target.value)}
+                  >
+                    <option value="">Any Online Host (Auto-match)</option>
+                    {onlineHosts.map((h) => (
+                      <option key={h.hostId} value={h.hostId}>
+                        {h.name} ({formatBytes(Math.max(0, h.totalBytes - h.usedBytes))} free)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <button
+                  className="btn-primary"
+                  style={{ width: '100%' }}
+                  disabled={!connected || !selectedFile || busy || onlineHosts.length === 0}
+                  onClick={handleUpload}
+                >
+                  {busy ? 'Transferring…' : 'Encrypt & Upload'}
+                </button>
+
+                {onlineHosts.length === 0 && (
+                  <div className="warn-text">
+                    No online hosts. Switch to Host Node or run the Rust host-agent.
+                  </div>
+                )}
+
+                <div className="status-banner">
+                  <div>{status}</div>
+                  {progress > 0 && (
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${progress}%` }} />
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <h2 className="card-title">My Encrypted Files</h2>
+                  <span className="mono">{storedFiles.length}</span>
+                </div>
+                {storedFiles.length === 0 ? (
+                  <div className="empty-state">
+                    No active files in this browser. Upload a file or restore your encrypted vault.
+                  </div>
+                ) : (
+                  <ul className="list">
+                    {storedFiles.map((f) => (
+                      <li key={f.fileId} className="row-item">
+                        <div className="row-meta">
+                          <div className="row-title">{f.fileName}</div>
+                          <div className="row-sub">
+                            {formatBytes(f.totalBytes)} · {f.hostName} ·{' '}
+                            <span className="mono">{f.fileId}</span>
+                          </div>
+                        </div>
+                        <div className="actions">
+                          <button className="btn-ghost" onClick={() => copyShareLink(f)}>
+                            Share Link
+                          </button>
+                          <button
+                            className="btn-ghost"
+                            disabled={!connected}
+                            onClick={() => handleVerifyPos(f)}
+                          >
+                            Verify PoS
+                          </button>
+                          <button
+                            className="btn-primary"
+                            disabled={busy || !connected}
+                            onClick={() => handleRetrieve(f)}
+                          >
+                            Retrieve
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+
+              {previewUrl && (
+                <section className="card">
+                  <div className="card-header">
+                    <h2 className="card-title">{previewName}</h2>
+                    <a className="btn-primary" href={previewUrl} download={previewName}>
+                      Download
+                    </a>
+                  </div>
+                  {previewMime.startsWith('video/') ? (
+                    <video src={previewUrl} controls className="preview-media" />
+                  ) : previewMime.startsWith('image/') ? (
+                    <img src={previewUrl} alt={previewName} className="preview-media" />
+                  ) : (
+                    <p className="card-desc">File decrypted and ready to download.</p>
+                  )}
+                </section>
+              )}
+            </div>
+
+            <div className="stack">
+              <section className="card">
+                <div className="card-header">
+                  <h2 className="card-title">Mesh Nodes</h2>
+                  <span className="mono">{onlineHosts.length} online</span>
+                </div>
+                {hosts.length === 0 ? (
+                  <div className="empty-state">No storage hosts registered yet.</div>
+                ) : (
+                  <ul className="list">
+                    {hosts.map((h) => {
+                      const pct = h.totalBytes
+                        ? Math.min(100, Math.round((h.usedBytes / h.totalBytes) * 100))
+                        : 0;
+                      return (
+                        <li key={h.hostId} className="row-item" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                            <div className="row-meta">
+                              <div className="row-title">{h.name}</div>
+                              <div className="mono">{h.hostId}</div>
+                            </div>
+                            <span className="pill">
+                              <span className={`dot ${h.online ? 'dot-live' : ''}`} />
+                              {h.online ? 'Online' : 'Offline'}
+                            </span>
+                          </div>
+                          <div className="row-sub" style={{ display: 'flex', justifyContent: 'space-between' }}>
+                            <span>Free: {formatBytes(Math.max(0, h.totalBytes - h.usedBytes))}</span>
+                            <span>{formatBytes(h.totalBytes)} total</span>
+                          </div>
+                          <div className="progress-track" style={{ marginTop: 4 }}>
+                            <div className="progress-fill" style={{ width: `${pct}%` }} />
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <h2 className="card-title">Encrypted Key Vault</h2>
+                </div>
+                <p className="card-desc">
+                  Wrap your file keys locally with PBKDF2 + AES-256-GCM to sync across devices.
+                </p>
+                <div className="field">
+                  <label className="label">Vault ID</label>
+                  <input
+                    className="input"
+                    placeholder="e.g. my-vault"
+                    value={vaultId}
+                    onChange={(e) => setVaultId(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label className="label">Master Passphrase</label>
+                  <input
+                    className="input"
+                    type="password"
+                    placeholder="Never leaves your browser"
+                    value={vaultPassphrase}
+                    onChange={(e) => setVaultPassphrase(e.target.value)}
+                  />
                 </div>
                 <div className="actions">
-                  <button className="btn-secondary" onClick={() => copyShareLink(f)}>
-                    Copy Share Link
+                  <button
+                    className="btn-ghost"
+                    style={{ flex: 1 }}
+                    disabled={!connected || !vaultId.trim() || !vaultPassphrase}
+                    onClick={handleBackupVault}
+                  >
+                    Backup Vault
                   </button>
                   <button
-                    className="btn-secondary"
-                    disabled={!connected}
-                    onClick={() => handleVerifyPos(f)}
+                    className="btn-ghost"
+                    style={{ flex: 1 }}
+                    disabled={!connected || !vaultId.trim() || !vaultPassphrase}
+                    onClick={handleRestoreVault}
                   >
-                    Verify (PoS)
-                  </button>
-                  <button className="btn" disabled={busy || !connected} onClick={() => handleRetrieve(f)}>
-                    Retrieve & Decrypt
+                    Restore Vault
                   </button>
                 </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      {previewUrl && (
-        <section className="card" style={{ marginTop: 20 }}>
-          <div className="preview-header">
-            <h2>Decrypted Preview: {previewName}</h2>
-            <a className="btn" href={previewUrl} download={previewName}>
-              Download File
-            </a>
+                {vaultStatus && <div className="status-banner">{vaultStatus}</div>}
+              </section>
+            </div>
           </div>
-          {previewMime.startsWith('video/') ? (
-            <video src={previewUrl} controls style={{ width: '100%', maxHeight: 420, marginTop: 12 }} />
-          ) : previewMime.startsWith('image/') ? (
-            <img src={previewUrl} alt={previewName} style={{ maxWidth: '100%', marginTop: 12 }} />
-          ) : (
-            <p className="muted">File decrypted and ready to download above.</p>
-          )}
-        </section>
-      )}
-        </>
-      )}
+        )}
+      </main>
     </div>
   );
 }
