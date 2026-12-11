@@ -157,20 +157,21 @@ export async function sendEncryptedFile(params: {
   const { dc, cleanup } = channel;
 
   try {
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const ackPromise = new Promise<number>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Host ack timed out')), 30000);
       dc.onmessage = (ev) => {
         if (typeof ev.data === 'string') {
           const msg = JSON.parse(ev.data);
           if (msg.action === 'ack' && msg.fileId === fileId) {
-            clearTimeout(timer);
+            if (timer) clearTimeout(timer);
             resolve(Number(msg.storedBytes) || file.size);
           } else if (msg.action === 'error') {
-            clearTimeout(timer);
+            if (timer) clearTimeout(timer);
             reject(new Error(msg.message || 'Host storage error'));
           }
         }
       };
+      (dc as unknown as { _rejectAck?: (err: Error) => void })._rejectAck = reject;
     });
 
     dc.send(JSON.stringify({ action: 'put_file', fileId, totalChunks }));
@@ -186,6 +187,11 @@ export async function sendEncryptedFile(params: {
     }
 
     dc.send(JSON.stringify({ action: 'put_done', fileId }));
+    timer = setTimeout(() => {
+      (dc as unknown as { _rejectAck?: (err: Error) => void })._rejectAck?.(
+        new Error('Host ack timed out'),
+      );
+    }, 60000);
     const storedBytes = await ackPromise;
     return storedBytes;
   } finally {
@@ -204,22 +210,21 @@ async function sendEncryptedFileViaRelay(params: {
 }): Promise<number> {
   const { ws, hostId, fileId, file, key, totalChunks, onProgress } = params;
 
-  const ackPromise = new Promise<number>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      ws.removeEventListener('message', onMsg);
-      reject(new Error('Host relay ack timed out'));
-    }, 60000);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let rejectAck: ((err: Error) => void) | null = null;
 
+  const ackPromise = new Promise<number>((resolve, reject) => {
+    rejectAck = reject;
     const onMsg = (ev: MessageEvent) => {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'relay' && msg.fileId === fileId) {
           if (msg.payload?.action === 'ack') {
-            clearTimeout(timer);
+            if (timer) clearTimeout(timer);
             ws.removeEventListener('message', onMsg);
             resolve(Number(msg.payload.storedBytes) || file.size);
           } else if (msg.payload?.action === 'error') {
-            clearTimeout(timer);
+            if (timer) clearTimeout(timer);
             ws.removeEventListener('message', onMsg);
             reject(new Error(msg.payload.message || 'Host relay error'));
           }
@@ -264,6 +269,10 @@ async function sendEncryptedFileViaRelay(params: {
       payload: { action: 'put_done', fileId },
     }),
   );
+
+  timer = setTimeout(() => {
+    rejectAck?.(new Error('Host relay ack timed out'));
+  }, 60000);
 
   return ackPromise;
 }

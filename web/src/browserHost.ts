@@ -77,13 +77,16 @@ export async function startBrowserHost(params: {
 
   const initialStats = await getHostStorageStats();
   onStats(initialStats);
+  let currentUsedBytes = initialStats.usedBytes;
 
   const ws = new WebSocket(coordinatorUrl);
   const peers = new Map<string, RTCPeerConnection>();
   const relayBytes = new Map<string, number>();
+  let relayQueue = Promise.resolve();
 
   const refreshStats = async () => {
     const s = await getHostStorageStats();
+    currentUsedBytes = s.usedBytes;
     onStats(s);
     return s;
   };
@@ -178,44 +181,56 @@ export async function startBrowserHost(params: {
           dc.binaryType = 'arraybuffer';
           let activeFileId = '';
           let storedBytes = 0;
+          let dcQueue = Promise.resolve();
 
-          dc.onmessage = async (msgEv) => {
-            if (typeof msgEv.data === 'string') {
-              const cmd = JSON.parse(msgEv.data);
-              const fid = String(cmd.fileId || '');
-              if (cmd.action === 'put_file') {
-                activeFileId = fid;
-                storedBytes = 0;
-                onLog(`[rtc-recv] Starting upload ${fid}`);
-              } else if (cmd.action === 'put_done') {
-                onLog(`[rtc-recv] Finished ${fid} (${storedBytes} B)`);
-                await refreshStats();
-                dc.send(JSON.stringify({ action: 'ack', fileId: fid, storedBytes }));
-              } else if (cmd.action === 'get_file') {
-                onLog(`[rtc-send] Serving ${fid}`);
-                const chunks = await getHostFileChunks(fid);
-                if (chunks.length === 0) {
-                  dc.send(JSON.stringify({ action: 'error', message: 'File not found on browser host' }));
+          dc.onmessage = (msgEv) => {
+            dcQueue = dcQueue.then(async () => {
+              if (typeof msgEv.data === 'string') {
+                const cmd = JSON.parse(msgEv.data);
+                const fid = String(cmd.fileId || '');
+                if (cmd.action === 'put_file') {
+                  activeFileId = fid;
+                  storedBytes = 0;
+                  onLog(`[rtc-recv] Starting upload ${fid}`);
+                } else if (cmd.action === 'put_done') {
+                  onLog(`[rtc-recv] Finished ${fid} (${storedBytes} B)`);
+                  await refreshStats();
+                  dc.send(JSON.stringify({ action: 'ack', fileId: fid, storedBytes }));
+                } else if (cmd.action === 'get_file') {
+                  onLog(`[rtc-send] Serving ${fid}`);
+                  const chunks = await getHostFileChunks(fid);
+                  if (chunks.length === 0) {
+                    dc.send(JSON.stringify({ action: 'error', message: 'File not found on browser host' }));
+                    return;
+                  }
+                  for (const chunk of chunks) {
+                    if (dc.bufferedAmount > 512 * 1024) {
+                      await new Promise<void>((res) => {
+                        dc.bufferedAmountLowThreshold = 128 * 1024;
+                        dc.onbufferedamountlow = () => {
+                          dc.onbufferedamountlow = null;
+                          res();
+                        };
+                      });
+                    }
+                    dc.send(chunk);
+                  }
+                  dc.send(JSON.stringify({ action: 'get_done', fileId: fid }));
+                  onLog(`[rtc-send] Completed retrieval for ${fid}`);
+                }
+              } else if (msgEv.data instanceof ArrayBuffer && activeFileId) {
+                const buf = msgEv.data;
+                if (buf.byteLength < 4) return;
+                if (currentUsedBytes + buf.byteLength > totalBytes) {
+                  dc.send(JSON.stringify({ action: 'error', message: 'Host storage quota exceeded' }));
                   return;
                 }
-                for (const chunk of chunks) {
-                  dc.send(chunk);
-                }
-                dc.send(JSON.stringify({ action: 'get_done', fileId: fid }));
-                onLog(`[rtc-send] Completed retrieval for ${fid}`);
+                const chunkIdx = new DataView(buf).getUint32(0, false);
+                await saveHostChunk(activeFileId, chunkIdx, buf);
+                currentUsedBytes += buf.byteLength;
+                storedBytes += buf.byteLength;
               }
-            } else if (msgEv.data instanceof ArrayBuffer && activeFileId) {
-              const buf = msgEv.data;
-              if (buf.byteLength < 4) return;
-              const stats = await getHostStorageStats();
-              if (stats.usedBytes + buf.byteLength > totalBytes) {
-                dc.send(JSON.stringify({ action: 'error', message: 'Host storage quota exceeded' }));
-                return;
-              }
-              const chunkIdx = new DataView(buf).getUint32(0, false);
-              await saveHostChunk(activeFileId, chunkIdx, buf);
-              storedBytes += buf.byteLength;
-            }
+            });
           };
         };
 
@@ -244,75 +259,77 @@ export async function startBrowserHost(params: {
       const payload = val.payload as { action?: string; data?: string };
       if (!payload) return;
 
-      if (payload.action === 'put_file') {
-        relayBytes.set(fileId, 0);
-        onLog(`[relay-recv] Starting upload ${fileId}`);
-      } else if (payload.action === 'put_chunk' && payload.data) {
-        const buf = base64ToArrayBuffer(payload.data);
-        const stats = await getHostStorageStats();
-        if (stats.usedBytes + buf.byteLength > totalBytes) {
+      relayQueue = relayQueue.then(async () => {
+        if (payload.action === 'put_file') {
+          relayBytes.set(fileId, 0);
+          onLog(`[relay-recv] Starting upload ${fileId}`);
+        } else if (payload.action === 'put_chunk' && payload.data) {
+          const buf = base64ToArrayBuffer(payload.data);
+          if (currentUsedBytes + buf.byteLength > totalBytes) {
+            ws.send(
+              JSON.stringify({
+                type: 'relay',
+                targetId: fromId,
+                fileId,
+                payload: { action: 'error', message: 'Host storage quota exceeded' },
+              }),
+            );
+            return;
+          }
+          if (buf.byteLength >= 4) {
+            const chunkIdx = new DataView(buf).getUint32(0, false);
+            await saveHostChunk(fileId, chunkIdx, buf);
+            currentUsedBytes += buf.byteLength;
+            relayBytes.set(fileId, (relayBytes.get(fileId) || 0) + buf.byteLength);
+          }
+        } else if (payload.action === 'put_done') {
+          const bytes = relayBytes.get(fileId) || 0;
+          relayBytes.delete(fileId);
+          onLog(`[relay-recv] Finished ${fileId} (${bytes} B)`);
+          await refreshStats();
           ws.send(
             JSON.stringify({
               type: 'relay',
               targetId: fromId,
               fileId,
-              payload: { action: 'error', message: 'Host storage quota exceeded' },
+              payload: { action: 'ack', fileId, storedBytes: bytes },
             }),
           );
-          return;
-        }
-        if (buf.byteLength >= 4) {
-          const chunkIdx = new DataView(buf).getUint32(0, false);
-          await saveHostChunk(fileId, chunkIdx, buf);
-          relayBytes.set(fileId, (relayBytes.get(fileId) || 0) + buf.byteLength);
-        }
-      } else if (payload.action === 'put_done') {
-        const bytes = relayBytes.get(fileId) || 0;
-        relayBytes.delete(fileId);
-        onLog(`[relay-recv] Finished ${fileId} (${bytes} B)`);
-        await refreshStats();
-        ws.send(
-          JSON.stringify({
-            type: 'relay',
-            targetId: fromId,
-            fileId,
-            payload: { action: 'ack', fileId, storedBytes: bytes },
-          }),
-        );
-      } else if (payload.action === 'get_file') {
-        onLog(`[relay-send] Serving ${fileId}`);
-        const chunks = await getHostFileChunks(fileId);
-        if (chunks.length === 0) {
+        } else if (payload.action === 'get_file') {
+          onLog(`[relay-send] Serving ${fileId}`);
+          const chunks = await getHostFileChunks(fileId);
+          if (chunks.length === 0) {
+            ws.send(
+              JSON.stringify({
+                type: 'relay',
+                targetId: fromId,
+                fileId,
+                payload: { action: 'error', message: 'File not found on browser host' },
+              }),
+            );
+            return;
+          }
+          for (const chunk of chunks) {
+            ws.send(
+              JSON.stringify({
+                type: 'relay',
+                targetId: fromId,
+                fileId,
+                payload: { action: 'chunk', data: uint8ToBase64(new Uint8Array(chunk)) },
+              }),
+            );
+          }
           ws.send(
             JSON.stringify({
               type: 'relay',
               targetId: fromId,
               fileId,
-              payload: { action: 'error', message: 'File not found on browser host' },
+              payload: { action: 'get_done', fileId },
             }),
           );
-          return;
+          onLog(`[relay-send] Completed retrieval for ${fileId}`);
         }
-        for (const chunk of chunks) {
-          ws.send(
-            JSON.stringify({
-              type: 'relay',
-              targetId: fromId,
-              fileId,
-              payload: { action: 'chunk', data: uint8ToBase64(new Uint8Array(chunk)) },
-            }),
-          );
-        }
-        ws.send(
-          JSON.stringify({
-            type: 'relay',
-            targetId: fromId,
-            fileId,
-            payload: { action: 'get_done', fileId },
-          }),
-        );
-        onLog(`[relay-send] Completed retrieval for ${fileId}`);
-      }
+      });
       return;
     }
 
