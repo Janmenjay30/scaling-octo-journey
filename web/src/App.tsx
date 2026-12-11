@@ -10,6 +10,11 @@ import {
   toBase64Url,
 } from './crypto';
 import { retrieveEncryptedFile, sendEncryptedFile } from './webrtc';
+import {
+  HostedFileStat,
+  OpenStorageRequest,
+  startBrowserHost,
+} from './browserHost';
 
 interface HostInfo {
   hostId: string;
@@ -97,6 +102,21 @@ export function App() {
 
   // Share link state (/f/<fileId>#<base64UrlKey>)
   const [sharedLink, setSharedLink] = useState<SharedLinkState | null>(null);
+
+  // Role switcher: client vs host
+  const [mode, setMode] = useState<'client' | 'host'>('client');
+  const hostCtrlRef = useRef<{ acceptRequest: (id: string) => void; stop: () => void } | null>(null);
+  const [hostRunning, setHostRunning] = useState(false);
+  const [hostName, setHostName] = useState('My Browser Node');
+  const [hostQuotaGb, setHostQuotaGb] = useState(2);
+  const [hostToken, setHostToken] = useState('');
+  const [hostAutoAccept, setHostAutoAccept] = useState(true);
+  const [hostLogs, setHostLogs] = useState<string[]>([]);
+  const [hostOpenReqs, setHostOpenReqs] = useState<OpenStorageRequest[]>([]);
+  const [hostStats, setHostStats] = useState<{ usedBytes: number; files: HostedFileStat[] }>({
+    usedBytes: 0,
+    files: [],
+  });
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(storedFiles));
@@ -404,6 +424,39 @@ export function App() {
     setStatus(`Copied zero-knowledge share link for "${item.fileName}" (key stays in #fragment).`);
   }
 
+  async function handleStartHost() {
+    if (hostRunning) return;
+    const cleanName = hostName.trim() || 'Browser Host';
+    const hostId = `host_${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+    const totalBytes = Math.max(1, hostQuotaGb) * 1024 * 1024 * 1024;
+    setHostLogs((prev) => [`Starting "${cleanName}" (${hostQuotaGb} GB quota)...`, ...prev]);
+
+    const ctrl = await startBrowserHost({
+      coordinatorUrl: COORDINATOR_URL,
+      hostId,
+      name: cleanName,
+      totalBytes,
+      autoAccept: hostAutoAccept,
+      token: hostToken.trim() || undefined,
+      onLog: (line) => setHostLogs((prev) => [line, ...prev].slice(0, 50)),
+      onRequests: setHostOpenReqs,
+      onStats: setHostStats,
+      onDisconnect: () => {
+        setHostRunning(false);
+        hostCtrlRef.current = null;
+        setHostLogs((prev) => ['[host] Disconnected from coordinator', ...prev]);
+      },
+    });
+    hostCtrlRef.current = ctrl;
+    setHostRunning(true);
+  }
+
+  function handleStopHost() {
+    hostCtrlRef.current?.stop();
+    hostCtrlRef.current = null;
+    setHostRunning(false);
+  }
+
   const onlineHosts = hosts.filter((h) => h.online);
 
   return (
@@ -413,10 +466,160 @@ export function App() {
           <h1>OctoVault</h1>
           <p className="subtitle">Personal Cloud Mesh & Zero-Knowledge P2P Storage</p>
         </div>
-        <div className={`badge ${connected ? 'badge-ok' : 'badge-err'}`}>
-          {connected ? `Connected (${clientId || '...'})` : 'Disconnected'}
+        <div className="actions" style={{ alignItems: 'center' }}>
+          <div className={`badge ${connected ? 'badge-ok' : 'badge-err'}`}>
+            {connected ? `Client (${clientId || '...'})` : 'Disconnected'}
+          </div>
+          {hostRunning && <div className="badge badge-ok">Host Online</div>}
         </div>
       </header>
+
+      <div className="tabs">
+        <button
+          className={`tab ${mode === 'client' ? 'tab-active' : ''}`}
+          onClick={() => setMode('client')}
+        >
+          Use Storage (Client)
+        </button>
+        <button
+          className={`tab ${mode === 'host' ? 'tab-active' : ''}`}
+          onClick={() => setMode('host')}
+        >
+          Lend Storage (Host System)
+        </button>
+      </div>
+
+      {mode === 'host' ? (
+        <div className="grid">
+          <section className="card">
+            <h2>Lend Storage From This Device</h2>
+            <p className="muted">
+              Register your laptop or phone as an encrypted storage node directly in the browser
+              (stored in IndexedDB). You only ever hold unreadable AES-256-GCM chunks.
+            </p>
+            <div className="field">
+              <label className="muted">Host Name</label>
+              <input
+                className="input"
+                disabled={hostRunning}
+                value={hostName}
+                onChange={(e) => setHostName(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label className="muted">Storage Quota to Lend (GB)</label>
+              <input
+                className="input"
+                type="number"
+                min={1}
+                max={100}
+                disabled={hostRunning}
+                value={hostQuotaGb}
+                onChange={(e) => setHostQuotaGb(Number(e.target.value) || 1)}
+              />
+            </div>
+            <div className="field">
+              <label className="muted">Host Secret Token (optional, prevents spoofing)</label>
+              <input
+                className="input"
+                type="password"
+                placeholder="Optional secret token"
+                disabled={hostRunning}
+                value={hostToken}
+                onChange={(e) => setHostToken(e.target.value)}
+              />
+            </div>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                disabled={hostRunning}
+                checked={hostAutoAccept}
+                onChange={(e) => setHostAutoAccept(e.target.checked)}
+              />
+              <span className="muted">Auto-accept incoming storage requests</span>
+            </label>
+            <div style={{ marginTop: 12 }}>
+              {hostRunning ? (
+                <button className="btn-secondary" onClick={handleStopHost}>
+                  Stop Lending Storage
+                </button>
+              ) : (
+                <button className="btn" onClick={handleStartHost}>
+                  Start Lending Storage
+                </button>
+              )}
+            </div>
+            <div className="status-box">
+              <strong>Used:</strong> {formatBytes(hostStats.usedBytes)} /{' '}
+              {formatBytes(hostQuotaGb * 1024 * 1024 * 1024)}
+            </div>
+            <p className="muted" style={{ marginTop: 12 }}>
+              For 24/7 background disk hosting on a laptop/NAS, run the Rust CLI:{' '}
+              <span className="mono">
+                cargo run -- --name my-laptop --storage-gb 10 --coordinator {COORDINATOR_URL}
+              </span>
+            </p>
+          </section>
+
+          <section className="card">
+            <h2>Open Storage Requests ({hostOpenReqs.length})</h2>
+            {hostOpenReqs.length === 0 ? (
+              <p className="muted">No open requests right now.</p>
+            ) : (
+              <ul className="list">
+                {hostOpenReqs.map((r) => (
+                  <li key={r.requestId} className="list-item">
+                    <div>
+                      <strong>{r.fileName}</strong> ({formatBytes(r.totalBytes)})
+                    </div>
+                    <button
+                      className="btn"
+                      disabled={!hostRunning}
+                      onClick={() => hostCtrlRef.current?.acceptRequest(r.requestId)}
+                    >
+                      Accept
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <hr className="divider" />
+            <h2>Encrypted Blobs Stored Here ({hostStats.files.length})</h2>
+            {hostStats.files.length === 0 ? (
+              <p className="muted">No encrypted chunks stored on this device yet.</p>
+            ) : (
+              <ul className="list">
+                {hostStats.files.map((f) => (
+                  <li key={f.fileId} className="list-item">
+                    <div>
+                      <span className="mono">{f.fileId}</span>
+                      <div className="muted">
+                        {f.chunks} chunks • {formatBytes(f.bytes)} (encrypted)
+                      </div>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <hr className="divider" />
+            <h2>Host Activity Log</h2>
+            <div className="status-box" style={{ maxHeight: 160, overflowY: 'auto' }}>
+              {hostLogs.length === 0 ? (
+                <div className="muted">Waiting to start...</div>
+              ) : (
+                hostLogs.map((line, idx) => (
+                  <div key={idx} className="mono">
+                    {line}
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        </div>
+      ) : (
+        <>
 
       {sharedLink && (
         <section className="card" style={{ marginBottom: 20, borderColor: '#2f81f7' }}>
@@ -624,6 +827,8 @@ export function App() {
             <p className="muted">File decrypted and ready to download above.</p>
           )}
         </section>
+      )}
+        </>
       )}
     </div>
   );
