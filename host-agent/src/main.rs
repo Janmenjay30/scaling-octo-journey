@@ -256,7 +256,8 @@ async fn stream_chunks_back(
 
     dc.send_text(json!({ "action": "get_done", "fileId": file_id }).to_string())
         .await?;
-    println!("[send] Completed retrieval for {file_id}");
+    let _ = fs::remove_dir_all(file_dir).await;
+    println!("[send] Completed retrieval & deleted {file_id} from host");
     Ok(())
 }
 
@@ -519,7 +520,8 @@ async fn main() -> Result<()> {
                                 })
                                 .to_string(),
                             );
-                            println!("[relay-send] Completed retrieval for {fid}");
+                            let _ = fs::remove_dir_all(&file_dir).await;
+                            println!("[relay-send] Completed retrieval & deleted {fid} from host");
                         });
                     }
                     _ => {}

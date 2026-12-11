@@ -379,6 +379,26 @@ wss.on('connection', (ws) => {
         break;
       }
 
+      case 'mark_deleted': {
+        const fileId = String(msg.fileId ?? '');
+        for (const [reqId, reqItem] of requests.entries()) {
+          if (reqItem.fileId === fileId) {
+            if (reqItem.hostId) {
+              const host = hosts.get(reqItem.hostId);
+              if (host) {
+                host.usedBytes = Math.max(0, host.usedBytes - reqItem.totalBytes);
+              }
+            }
+            requests.delete(reqId);
+          }
+        }
+        fileToHost.delete(fileId);
+        saveState();
+        broadcastState();
+        console.log(`[del] ${fileId} deleted after transfer`);
+        break;
+      }
+
       case 'request_retrieval': {
         const peer = socketToPeer.get(ws);
         if (!peer || peer.role !== 'client') return;

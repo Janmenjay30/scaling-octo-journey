@@ -114,3 +114,20 @@ export async function getHostStorageStats(): Promise<{
     req.onerror = () => reject(req.error);
   });
 }
+
+export async function deleteHostFile(fileId: string): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    const index = store.index('by_file');
+    const req = index.getAllKeys(IDBKeyRange.only(fileId));
+    req.onsuccess = () => {
+      for (const key of req.result) {
+        store.delete(key);
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}

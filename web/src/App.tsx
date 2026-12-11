@@ -338,7 +338,10 @@ export function App() {
       setPreviewUrl(url);
       setPreviewMime(item.mimeType);
       setPreviewName(item.fileName);
-      setStatus(`Decrypted "${item.fileName}" successfully!`);
+
+      ws.send(JSON.stringify({ type: 'mark_deleted', fileId: item.fileId }));
+      setStoredFiles((prev) => prev.filter((f) => f.fileId !== item.fileId));
+      setStatus(`Decrypted "${item.fileName}" and deleted from host!`);
     } catch (err) {
       setStatus(`Error: ${(err as Error).message}`);
     } finally {

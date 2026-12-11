@@ -1,4 +1,5 @@
 import {
+  deleteHostFile,
   getHostChunk,
   getHostFileChunks,
   getHostStorageStats,
@@ -216,7 +217,9 @@ export async function startBrowserHost(params: {
                     dc.send(chunk);
                   }
                   dc.send(JSON.stringify({ action: 'get_done', fileId: fid }));
-                  onLog(`[rtc-send] Completed retrieval for ${fid}`);
+                  await deleteHostFile(fid);
+                  await refreshStats();
+                  onLog(`[rtc-send] Completed & deleted ${fid} from host`);
                 }
               } else if (msgEv.data instanceof ArrayBuffer && activeFileId) {
                 const buf = msgEv.data;
@@ -327,7 +330,9 @@ export async function startBrowserHost(params: {
               payload: { action: 'get_done', fileId },
             }),
           );
-          onLog(`[relay-send] Completed retrieval for ${fileId}`);
+          await deleteHostFile(fileId);
+          await refreshStats();
+          onLog(`[relay-send] Completed & deleted ${fileId} from host`);
         }
       });
       return;
