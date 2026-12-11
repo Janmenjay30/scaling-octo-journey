@@ -147,10 +147,10 @@ jobs:
 
       - name: Build & Push Image to Artifact Registry
         run: |
-          gcloud builds submit . \
-            --tag us-central1-docker.pkg.dev/project-370dbfa3-3534-423f-bdb/octovault/octovault:${{ github.sha }} \
-            --project=project-370dbfa3-3534-423f-bdb \
-            --quiet
+          gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+          IMAGE="us-central1-docker.pkg.dev/project-370dbfa3-3534-423f-bdb/octovault/octovault:${{ github.sha }}"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
 
       - name: Get GKE Credentials
         uses: google-github-actions/get-gke-credentials@v2
