@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { startAuthentication, startRegistration } from '@simplewebauthn/browser';
 import {
   CHUNK_SIZE,
   decryptVault,
@@ -66,6 +67,12 @@ function getApiBaseUrl(): string {
 
 const COORDINATOR_URL = getDefaultCoordinatorUrl();
 const STORAGE_KEY = 'octovault_files_v1';
+const SESSION_KEY = 'octovault_session_v1';
+
+interface AuthSession {
+  token: string;
+  user: { userId: string; username: string };
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -117,6 +124,27 @@ export function App() {
     usedBytes: 0,
     files: [],
   });
+
+  // Device Passkey (WebAuthn) auth state
+  const [session, setSession] = useState<AuthSession | null>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
+    } catch {
+      return null;
+    }
+  });
+  const [authUsername, setAuthUsername] = useState('');
+  const [authMsg, setAuthMsg] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+
+  useEffect(() => {
+    if (session) {
+      localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+      if (!vaultId) setVaultId(session.user.username);
+    } else {
+      localStorage.removeItem(SESSION_KEY);
+    }
+  }, [session]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(storedFiles));
@@ -430,17 +458,19 @@ export function App() {
   async function handleStartHost() {
     if (hostRunning) return;
     const cleanName = hostName.trim() || 'Browser Host';
-    const hostId = `host_${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+    const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const hostId = session ? `host_${session.user.username.toLowerCase()}_${slug}` : `host_${slug}`;
     const totalBytes = Math.max(1, hostQuotaGb) * 1024 * 1024 * 1024;
     setHostLogs((prev) => [`Starting "${cleanName}" (${hostQuotaGb} GB quota)...`, ...prev]);
 
     const ctrl = await startBrowserHost({
       coordinatorUrl: COORDINATOR_URL,
       hostId,
-      name: cleanName,
+      name: session ? `${cleanName} (@${session.user.username})` : cleanName,
       totalBytes,
       autoAccept: hostAutoAccept,
       token: hostToken.trim() || undefined,
+      authToken: session?.token,
       onLog: (line) => setHostLogs((prev) => [line, ...prev].slice(0, 50)),
       onRequests: setHostOpenReqs,
       onStats: setHostStats,
@@ -460,6 +490,75 @@ export function App() {
     setHostRunning(false);
   }
 
+  async function handlePasskeyRegister() {
+    const username = authUsername.trim();
+    if (!username) {
+      setAuthMsg('Enter a username to register your device passkey.');
+      return;
+    }
+    setAuthBusy(true);
+    setAuthMsg('Requesting device passkey prompt...');
+    try {
+      const optRes = await fetch(`${getApiBaseUrl()}/api/auth/register/options`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username }),
+      });
+      const optData = await optRes.json();
+      if (!optRes.ok) throw new Error(optData.error || 'Failed to start registration');
+
+      const attResp = await startRegistration({ optionsJSON: optData.options });
+
+      const verRes = await fetch(`${getApiBaseUrl()}/api/auth/register/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ challengeId: optData.challengeId, response: attResp }),
+      });
+      const verData = await verRes.json();
+      if (!verRes.ok || !verData.verified) {
+        throw new Error(verData.error || 'Passkey verification failed');
+      }
+      setSession({ token: verData.token, user: verData.user });
+      setAuthMsg(`Device passkey registered for @${verData.user.username}!`);
+    } catch (err) {
+      setAuthMsg(`Passkey error: ${(err as Error).message}`);
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handlePasskeyLogin() {
+    setAuthBusy(true);
+    setAuthMsg('Waiting for device passkey verification...');
+    try {
+      const optRes = await fetch(`${getApiBaseUrl()}/api/auth/login/options`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: authUsername.trim() || undefined }),
+      });
+      const optData = await optRes.json();
+      if (!optRes.ok) throw new Error(optData.error || 'Failed to start login');
+
+      const authResp = await startAuthentication({ optionsJSON: optData.options });
+
+      const verRes = await fetch(`${getApiBaseUrl()}/api/auth/login/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ challengeId: optData.challengeId, response: authResp }),
+      });
+      const verData = await verRes.json();
+      if (!verRes.ok || !verData.verified) {
+        throw new Error(verData.error || 'Device login failed');
+      }
+      setSession({ token: verData.token, user: verData.user });
+      setAuthMsg(`Signed in with device passkey as @${verData.user.username}!`);
+    } catch (err) {
+      setAuthMsg(`Sign-in error: ${(err as Error).message}`);
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
   const onlineHosts = hosts.filter((h) => h.online);
 
   return (
@@ -476,6 +575,45 @@ export function App() {
           {hostRunning && <div className="badge badge-ok">Host Online</div>}
         </div>
       </header>
+
+      <section className="card" style={{ marginBottom: 20 }}>
+        {session ? (
+          <div className="preview-header">
+            <div>
+              <strong>Signed in with Device Passkey:</strong>{' '}
+              <span className="mono">@{session.user.username}</span>{' '}
+              <span className="muted">({session.user.userId})</span>
+            </div>
+            <button
+              className="btn-secondary"
+              onClick={() => {
+                setSession(null);
+                setAuthMsg('Signed out.');
+              }}
+            >
+              Sign Out
+            </button>
+          </div>
+        ) : (
+          <div className="actions" style={{ alignItems: 'center' }}>
+            <input
+              className="input"
+              style={{ maxWidth: 220 }}
+              placeholder="Username (for new passkey)"
+              value={authUsername}
+              disabled={authBusy}
+              onChange={(e) => setAuthUsername(e.target.value)}
+            />
+            <button className="btn" disabled={authBusy} onClick={handlePasskeyRegister}>
+              Register Device (Passkey)
+            </button>
+            <button className="btn-secondary" disabled={authBusy} onClick={handlePasskeyLogin}>
+              Sign In with Device
+            </button>
+            {authMsg && <span className="muted">{authMsg}</span>}
+          </div>
+        )}
+      </section>
 
       <div className="tabs">
         <button

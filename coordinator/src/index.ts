@@ -1,8 +1,15 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
+import {
+  generateRegistrationOptions,
+  verifyRegistrationResponse,
+  generateAuthenticationOptions,
+  verifyAuthenticationResponse,
+  type AuthenticatorTransport,
+} from '@simplewebauthn/server';
 
 interface HostInfo {
   hostId: string;
@@ -11,9 +18,25 @@ interface HostInfo {
   usedBytes: number;
   online: boolean;
   tokenHash?: string;
+  ownerUserId?: string;
+  ownerUsername?: string;
   ownerVaultId?: string;
   lastVerifiedAt?: number;
   ws: WebSocket | null;
+}
+
+interface StoredPasskey {
+  id: string;
+  publicKeyB64: string;
+  counter: number;
+  transports?: AuthenticatorTransport[];
+}
+
+interface UserAccount {
+  userId: string;
+  username: string;
+  passkeys: StoredPasskey[];
+  createdAt: number;
 }
 
 interface ClientInfo {
@@ -69,8 +92,34 @@ const clients = new Map<string, ClientInfo>();
 const requests = new Map<string, StorageRequest>();
 const fileToHost = new Map<string, string>();
 const vaults = new Map<string, EncryptedVault>();
+const users = new Map<string, UserAccount>();
+const authChallenges = new Map<string, { challenge: string; userId?: string; username?: string; createdAt: number }>();
 const pendingChallenges = new Map<string, PendingChallenge>();
 const socketToPeer = new Map<WebSocket, { role: 'host' | 'client'; id: string }>();
+
+let sessionSecret = process.env.SESSION_SECRET || randomBytes(32).toString('hex');
+
+function signSessionToken(payload: { userId: string; username: string }): string {
+  const data = Buffer.from(
+    JSON.stringify({ ...payload, iat: Date.now() }),
+    'utf8',
+  ).toString('base64url');
+  const sig = createHmac('sha256', sessionSecret).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifySessionToken(token?: string | null): { userId: string; username: string } | null {
+  if (!token || !token.includes('.')) return null;
+  const [data, sig] = token.split('.');
+  const expected = createHmac('sha256', sessionSecret).update(data).digest('base64url');
+  if (sig.length !== expected.length) return null;
+  if (!timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  try {
+    return JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
 
 function sha256Hex(input: string): string {
   return createHash('sha256').update(input).digest('hex');
@@ -100,7 +149,15 @@ function loadState(): void {
         vaults.set(v.vaultId, v);
       }
     }
-    console.log(`[state] Loaded ${hosts.size} hosts, ${requests.size} requests, ${vaults.size} vaults`);
+    if (Array.isArray(raw.users)) {
+      for (const u of raw.users) {
+        users.set(u.userId, u);
+      }
+    }
+    if (typeof raw.sessionSecret === 'string' && raw.sessionSecret.length >= 32) {
+      sessionSecret = raw.sessionSecret;
+    }
+    console.log(`[state] Loaded ${hosts.size} hosts, ${requests.size} requests, ${vaults.size} vaults, ${users.size} users`);
   } catch (err) {
     console.error('[state] Failed to load state:', err);
   }
@@ -116,6 +173,8 @@ function saveState(): void {
       requests: Array.from(requests.values()),
       fileToHost: Array.from(fileToHost.entries()),
       vaults: Array.from(vaults.values()),
+      users: Array.from(users.values()),
+      sessionSecret,
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(snapshot, null, 2));
   } catch (err) {
@@ -178,8 +237,43 @@ function findFileMeta(fileId: string) {
   return null;
 }
 
-const server = http.createServer((req, res) => {
+function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > 1024 * 1024) reject(new Error('Body too large'));
+    });
+    req.on('end', () => {
+      try {
+        resolve(body ? JSON.parse(body) : {});
+      } catch {
+        reject(new Error('Invalid JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function getRpConfig(req: http.IncomingMessage) {
+  const hostHeader = req.headers.host || 'localhost:8080';
+  const rpID = hostHeader.split(':')[0];
+  const originHeader = req.headers.origin;
+  const proto = req.headers['x-forwarded-proto'] === 'https' || !rpID.includes('localhost') ? 'https' : 'http';
+  const expectedOrigin = originHeader || `${proto}://${hostHeader}`;
+  return { rpID, rpName: 'OctoVault', expectedOrigin };
+}
+
+const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
   const urlPath = (req.url || '/').split('?')[0];
 
   if (urlPath === '/health') {
@@ -190,8 +284,223 @@ const server = http.createServer((req, res) => {
         onlineHosts: Array.from(hosts.values()).filter((h) => h.online).length,
         connectedClients: clients.size,
         vaults: vaults.size,
+        users: users.size,
       }),
     );
+    return;
+  }
+
+  if (urlPath === '/api/auth/me' && req.method === 'GET') {
+    const auth = req.headers.authorization || '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+    const session = verifySessionToken(token);
+    if (!session) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ user: session }));
+    return;
+  }
+
+  if (urlPath === '/api/auth/register/options' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const username = String(body.username || '').trim();
+      if (!username) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Username is required' }));
+        return;
+      }
+      const existing = Array.from(users.values()).find(
+        (u) => u.username.toLowerCase() === username.toLowerCase(),
+      );
+      if (existing) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Username already registered. Use Sign In with Device.' }));
+        return;
+      }
+      const userId = `usr_${randomUUID().slice(0, 10)}`;
+      const { rpID, rpName } = getRpConfig(req);
+      const options = await generateRegistrationOptions({
+        rpName,
+        rpID,
+        userName: username,
+        attestationType: 'none',
+        authenticatorSelection: {
+          residentKey: 'required',
+          userVerification: 'preferred',
+        },
+      });
+      const challengeId = randomUUID();
+      authChallenges.set(challengeId, {
+        challenge: options.challenge,
+        userId,
+        username,
+        createdAt: Date.now(),
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ challengeId, options }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: (err as Error).message }));
+    }
+    return;
+  }
+
+  if (urlPath === '/api/auth/register/verify' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const challengeId = String(body.challengeId || '');
+      const pending = authChallenges.get(challengeId);
+      if (!pending || !pending.userId || !pending.username) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid or expired registration challenge' }));
+        return;
+      }
+      authChallenges.delete(challengeId);
+      const { rpID, expectedOrigin } = getRpConfig(req);
+      const verification = await verifyRegistrationResponse({
+        response: body.response as Parameters<typeof verifyRegistrationResponse>[0]['response'],
+        expectedChallenge: pending.challenge,
+        expectedOrigin,
+        expectedRPID: rpID,
+      });
+      if (!verification.verified || !verification.registrationInfo) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Passkey verification failed' }));
+        return;
+      }
+      const { credential } = verification.registrationInfo;
+      const newUser: UserAccount = {
+        userId: pending.userId,
+        username: pending.username,
+        passkeys: [
+          {
+            id: credential.id,
+            publicKeyB64: Buffer.from(credential.publicKey).toString('base64'),
+            counter: credential.counter,
+            transports: credential.transports as AuthenticatorTransport[] | undefined,
+          },
+        ],
+        createdAt: Date.now(),
+      };
+      users.set(newUser.userId, newUser);
+      saveState();
+      const token = signSessionToken({ userId: newUser.userId, username: newUser.username });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          verified: true,
+          token,
+          user: { userId: newUser.userId, username: newUser.username },
+        }),
+      );
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: (err as Error).message }));
+    }
+    return;
+  }
+
+  if (urlPath === '/api/auth/login/options' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const username = typeof body.username === 'string' ? body.username.trim() : '';
+      const user = username
+        ? Array.from(users.values()).find(
+            (u) => u.username.toLowerCase() === username.toLowerCase(),
+          )
+        : undefined;
+      if (username && !user) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'User not found' }));
+        return;
+      }
+      const { rpID } = getRpConfig(req);
+      const options = await generateAuthenticationOptions({
+        rpID,
+        userVerification: 'preferred',
+        allowCredentials: user
+          ? user.passkeys.map((p) => ({ id: p.id, transports: p.transports }))
+          : undefined,
+      });
+      const challengeId = randomUUID();
+      authChallenges.set(challengeId, {
+        challenge: options.challenge,
+        userId: user?.userId,
+        createdAt: Date.now(),
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ challengeId, options }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: (err as Error).message }));
+    }
+    return;
+  }
+
+  if (urlPath === '/api/auth/login/verify' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const challengeId = String(body.challengeId || '');
+      const pending = authChallenges.get(challengeId);
+      if (!pending) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid or expired login challenge' }));
+        return;
+      }
+      authChallenges.delete(challengeId);
+      const response = body.response as Parameters<typeof verifyAuthenticationResponse>[0]['response'];
+      let matchedUser: UserAccount | undefined;
+      let matchedPasskey: StoredPasskey | undefined;
+      for (const u of users.values()) {
+        const pk = u.passkeys.find((p) => p.id === response.id);
+        if (pk) {
+          matchedUser = u;
+          matchedPasskey = pk;
+          break;
+        }
+      }
+      if (!matchedUser || !matchedPasskey) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Passkey not recognized on this server' }));
+        return;
+      }
+      const { rpID, expectedOrigin } = getRpConfig(req);
+      const verification = await verifyAuthenticationResponse({
+        response,
+        expectedChallenge: pending.challenge,
+        expectedOrigin,
+        expectedRPID: rpID,
+        credential: {
+          id: matchedPasskey.id,
+          publicKey: new Uint8Array(Buffer.from(matchedPasskey.publicKeyB64, 'base64')),
+          counter: matchedPasskey.counter,
+          transports: matchedPasskey.transports,
+        },
+      });
+      if (!verification.verified) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Device signature verification failed' }));
+        return;
+      }
+      matchedPasskey.counter = verification.authenticationInfo.newCounter;
+      saveState();
+      const token = signSessionToken({ userId: matchedUser.userId, username: matchedUser.username });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          verified: true,
+          token,
+          user: { userId: matchedUser.userId, username: matchedUser.username },
+        }),
+      );
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: (err as Error).message }));
+    }
     return;
   }
 
@@ -247,6 +556,8 @@ wss.on('connection', (ws) => {
         const totalBytes = Number(msg.totalBytes) || 0;
         const usedBytes = Number(msg.usedBytes) || 0;
         const token = typeof msg.token === 'string' && msg.token.length > 0 ? msg.token : undefined;
+        const authToken = typeof msg.authToken === 'string' ? msg.authToken : undefined;
+        const session = verifySessionToken(authToken);
         const ownerVaultId =
           typeof msg.ownerVaultId === 'string' && msg.ownerVaultId.length > 0
             ? msg.ownerVaultId
@@ -254,6 +565,14 @@ wss.on('connection', (ws) => {
         const tokenHash = token ? sha256Hex(token) : undefined;
 
         const existing = hosts.get(hostId);
+        if (existing?.ownerUserId && (!session || session.userId !== existing.ownerUserId)) {
+          send(ws, {
+            type: 'error',
+            message: `Host "${hostId}" is bound to another device passkey account. Sign in with that passkey.`,
+          });
+          ws.close();
+          return;
+        }
         if (existing?.tokenHash && existing.tokenHash !== tokenHash) {
           send(ws, {
             type: 'error',
@@ -270,6 +589,8 @@ wss.on('connection', (ws) => {
           usedBytes,
           online: true,
           tokenHash: tokenHash || existing?.tokenHash,
+          ownerUserId: session?.userId ?? existing?.ownerUserId,
+          ownerUsername: session?.username ?? existing?.ownerUsername,
           ownerVaultId: ownerVaultId ?? existing?.ownerVaultId,
           lastVerifiedAt: existing?.lastVerifiedAt,
           ws,

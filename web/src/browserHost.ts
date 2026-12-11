@@ -55,6 +55,7 @@ export async function startBrowserHost(params: {
   totalBytes: number;
   autoAccept: boolean;
   token?: string;
+  authToken?: string;
   onLog: (line: string) => void;
   onRequests: (reqs: OpenStorageRequest[]) => void;
   onStats: (stats: { usedBytes: number; files: HostedFileStat[] }) => void;
@@ -70,6 +71,7 @@ export async function startBrowserHost(params: {
     totalBytes,
     autoAccept,
     token,
+    authToken,
     onLog,
     onRequests,
     onStats,
@@ -101,6 +103,7 @@ export async function startBrowserHost(params: {
         totalBytes,
         usedBytes: initialStats.usedBytes,
         token: token || undefined,
+        authToken: authToken || undefined,
       }),
     );
   };
