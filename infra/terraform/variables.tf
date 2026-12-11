@@ -18,6 +18,7 @@ variable "service_name" {
 variable "container_image" {
   description = "Container image URI to deploy to Cloud Run"
   type        = string
+  default     = "us-central1-docker.pkg.dev/project-370dbfa3-3534-423f-bdb/octovault/octovault:latest"
 }
 
 variable "github_repo" {

@@ -1,6 +1,11 @@
 terraform {
   required_version = ">= 1.6.0"
 
+  backend "gcs" {
+    bucket = "octovault-tfstate-project-370dbfa3-3534-423f-bdb"
+    prefix = "terraform/state"
+  }
+
   required_providers {
     google = {
       source  = "hashicorp/google"
@@ -87,6 +92,16 @@ resource "google_cloud_run_v2_service" "octovault" {
         }
       }
     }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      template[0].containers[0].image,
+      build_config,
+      scaling,
+      client,
+      client_version,
+    ]
   }
 
   depends_on = [google_project_service.enabled]
