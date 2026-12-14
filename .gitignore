@@ -1,0 +1,10 @@
+node_modules/
+dist/
+target/
+host-data/
+.terraform/
+*.tfstate*
+terraform.tfvars
+coordinator-state.json
+.env*
+.DS_Store
